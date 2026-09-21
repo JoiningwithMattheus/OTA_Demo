@@ -1,0 +1,264 @@
+\documentclass[aspectratio=169]{beamer}
+
+\usetheme{Madrid}
+\usecolortheme{default}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{xcolor}
+
+\definecolor{codebg}{RGB}{245,245,245}
+\lstset{
+  basicstyle=\ttfamily\scriptsize,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  breaklines=true,
+  columns=fullflexible
+}
+
+\title{Raspberry Pi Pico W Advanced OTA Demo}
+\subtitle{A/B Slots, SSBL, Recovery, and Local Release Server}
+\author{Prepared Demo Notes}
+\date{26 August 2026}
+
+\begin{document}
+
+\begin{frame}
+  \titlepage
+\end{frame}
+
+\begin{frame}{Goal}
+  \begin{itemize}
+    \item Demonstrate a complete over-the-air firmware update lifecycle.
+    \item Keep the active firmware safe during update.
+    \item Show progress, validation, retry, and rollback.
+    \item Exclude production security features by design.
+  \end{itemize}
+\end{frame}
+
+\begin{frame}[fragile]{Architecture}
+\begin{lstlisting}
+Release Server
+      |
+      | HTTP over Wi-Fi
+      v
+Pico W Application
+      |
+      v
+OTA Manager -> Network Client
+      |
+      v
+Flash Manager -> Inactive Slot
+      |
+      v
+Metadata
+      |
+      v
+SSBL after reboot -> Selected Firmware
+\end{lstlisting}
+\end{frame}
+
+\begin{frame}[fragile]{Flash Layout}
+\begin{lstlisting}
+RP2040 external flash
+
+0x10000000  Bootloader / SSBL
+            OTA metadata sector
+            Application Slot A
+            Application Slot B
+            Reserved / filesystem if needed
+\end{lstlisting}
+Exact addresses must come from the linker scripts and shared flash layout
+configuration.
+\end{frame}
+
+\begin{frame}[fragile]{A/B Slot Rule}
+  \begin{itemize}
+    \item If Slot A is active, OTA writes Slot B.
+    \item If Slot B is active, OTA writes Slot A.
+    \item The running firmware never overwrites itself.
+  \end{itemize}
+\begin{lstlisting}
+active = get_active_slot()
+target = get_inactive_slot()
+write_firmware(target)
+mark_pending(target)
+reboot()
+\end{lstlisting}
+\end{frame}
+
+\begin{frame}[fragile]{Metadata Design}
+\begin{lstlisting}
+typedef struct {
+    uint32_t magic;
+    uint32_t active_slot;
+    uint32_t pending_slot;
+    uint32_t previous_slot;
+    uint32_t version;
+    uint32_t image_size;
+    uint32_t boot_attempts;
+    uint32_t state;
+    uint32_t crc_or_checksum;
+} ota_metadata_t;
+\end{lstlisting}
+Metadata survives reset and connects the application OTA manager to the SSBL.
+\end{frame}
+
+\begin{frame}[fragile]{OTA State Machine}
+\begin{lstlisting}
+IDLE
+  -> UPDATE_REQUESTED
+  -> PREPARING
+  -> DOWNLOADING
+  -> WRITING
+  -> READY
+  -> PENDING_BOOT
+  -> REBOOT
+  -> BOOT_VALIDATION
+  -> CONFIRMED or RECOVERY
+\end{lstlisting}
+\end{frame}
+
+\begin{frame}[fragile]{Chunked Transfer}
+  \begin{itemize}
+    \item Firmware is read through a fixed-size buffer.
+    \item The full image is not allocated in RAM.
+    \item Progress uses received bytes divided by total bytes.
+  \end{itemize}
+\begin{lstlisting}
+[OTA] Size: 251392 bytes
+[OTA] 25%
+[OTA] 50%
+[OTA] 75%
+[OTA] 100%
+[OTA] Download complete
+\end{lstlisting}
+\end{frame}
+
+\begin{frame}[fragile]{SSBL Boot Decision}
+  \begin{enumerate}
+    \item Start after reset.
+    \item Read metadata.
+    \item Check pending slot.
+    \item Validate image size and header.
+    \item Boot pending image or previous confirmed image.
+  \end{enumerate}
+\begin{lstlisting}
+[SSBL] Active slot: A
+[SSBL] Pending slot: B
+[SSBL] Slot B: valid
+[SSBL] Booting slot B
+\end{lstlisting}
+\end{frame}
+
+\begin{frame}[fragile]{Boot Confirmation}
+  \begin{itemize}
+    \item New firmware starts in pending state.
+    \item It runs startup self-test.
+    \item Passing self-test confirms the image.
+    \item Failing self-test marks image invalid and reboots.
+  \end{itemize}
+\begin{lstlisting}
+[SELFTEST] System PASS
+[SELFTEST] Flash PASS
+[SELFTEST] Network PASS
+[BOOT] Firmware confirmed
+\end{lstlisting}
+\end{frame}
+
+\begin{frame}[fragile]{Demo A: Successful Update}
+\begin{lstlisting}
+Start:
+  Firmware 1.0.0, Slot A
+
+Deploy:
+  2.0.0
+
+Result:
+  Firmware 2.0.0, Slot B
+\end{lstlisting}
+\end{frame}
+
+\begin{frame}[fragile]{Demo B: Interrupted Update}
+\begin{lstlisting}
+Start:
+  Firmware 2.0.0, Slot B
+
+Deploy:
+  3.0.0 with interruption at 50%
+
+Result:
+  Firmware 2.0.0, Slot B
+  Device remains operational
+\end{lstlisting}
+\end{frame}
+
+\begin{frame}[fragile]{Demo C: Retry}
+\begin{lstlisting}
+Start:
+  Firmware 2.0.0, Slot B
+
+Deploy:
+  3.0.0 without interruption
+
+Result:
+  Firmware 3.0.0, Slot A
+\end{lstlisting}
+\end{frame}
+
+\begin{frame}[fragile]{Demo D: Bad Firmware Recovery}
+\begin{lstlisting}
+Start:
+  Firmware 3.0.0, Slot A
+
+Deploy:
+  4.0.0-bad to Slot B
+
+Self-test:
+  FAIL
+
+Recovery:
+  Boot previous firmware 3.0.0, Slot A
+\end{lstlisting}
+\end{frame}
+
+\begin{frame}[fragile]{Local Release Server}
+  \begin{itemize}
+    \item Hosts firmware files from \texttt{server/releases/}.
+    \item Provides release, device, deployment, and progress APIs.
+    \item Shows a lightweight browser dashboard.
+  \end{itemize}
+\begin{lstlisting}
+GET  /api/releases
+GET  /api/status
+GET  /api/ota
+GET  /firmware/<version>
+POST /api/deploy
+\end{lstlisting}
+\end{frame}
+
+\begin{frame}{Known Limitations}
+  \begin{itemize}
+    \item No cryptographic signatures.
+    \item No secure boot.
+    \item No authentication or authorization.
+    \item No flash encryption.
+    \item No production cloud deployment.
+  \end{itemize}
+This demo focuses on OTA reliability, not OTA security.
+\end{frame}
+
+\begin{frame}{References}
+  \footnotesize
+  \begin{itemize}
+    \item Raspberry Pi Pico-series documentation: \url{https://www.raspberrypi.com/documentation/microcontrollers/pico-series.html}
+    \item Raspberry Pi Pico C/C++ SDK documentation: \url{https://www.raspberrypi.com/documentation/microcontrollers/c_sdk.html}
+    \item Pico SDK hardware flash API: \url{https://www.raspberrypi.com/documentation/pico-sdk/hardware.html}
+    \item Pico SDK networking API: \url{https://www.raspberrypi.com/documentation/pico-sdk/networking.html}
+    \item lwIP HTTP client documentation: \url{https://www.nongnu.org/lwip/2_1_x/group__httpc.html}
+    \item Flask quickstart: \url{https://flask.palletsprojects.com/en/stable/quickstart/}
+  \end{itemize}
+\end{frame}
+
+\end{document}
