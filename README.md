@@ -1,217 +1,49 @@
-# Raspberry Pi Pico W Advanced OTA Demo
+# Embedded Systems & Dual-Slot A/B OTA Firmware Platform (RP2040 / Pico W)
 
-Current status: this workspace did not contain source code when the
-documentation was created. The files in `docs/` and `presentation/` explain the intended implementation, testing procedure, references, and demo flow.
+Bare-metal and SDK-level embedded systems engineering on **RP2040 / Raspberry Pi Pico W**, featuring a custom **second-stage A/B OTA bootloader**, **hardware power instrumentation**, **PIO protocol state machines**, **DMA**, **multicore synchronization**, and **TinyUSB HID**.
 
-## What The Demo Proves
+---
 
-- Firmware can be updated over Wi-Fi after the first USB installation.
-- The active firmware slot is never overwritten.
-- Firmware downloads are chunked instead of loaded fully into RAM.
-- Incomplete downloads are rejected.
-- A newly booted firmware must pass self-test before it is confirmed.
-- Failed firmware can roll back to the previous working slot.
-- Device state and OTA progress are visible through logs and HTTP APIs.
+## Dual-Slot A/B OTA Boot Architecture (`ota-ab-bootloader/`)
 
-## Expected Project Structure
-
-Use this structure when the implementation is added:
-
-```text
-bootloader/
-  ssbl.c
-  ssbl.h
-  boot_metadata.c
-app/
-  main.c
-  application.c
-  version.h
-  self_test.c
-ota/
-  ota_manager.c
-  ota_manager.h
-  ota_flash.c
-  ota_flash.h
-  ota_metadata.c
-  ota_metadata.h
-  ota_network.c
-  ota_network.h
-server/
-  server.py
-  releases/
-  web/
-docs/
-presentation/
+```mermaid
+flowchart TD
+    ROM["RP2040 Boot ROM"] --> Boot2["Pico SDK boot2 (QSPI/XIP init)"]
+    Boot2 --> SSBL["Custom Second-Stage Bootloader (ssbl.c @ 0x10000000)"]
+    SSBL --> Meta["Redundant Metadata Sectors (0x10020000 / 0x10021000)"]
+    SSBL -->|Active Slot A| SlotA["Slot A Application (0x10022000, 956 KB)"]
+    SSBL -->|Pending / Active Slot B| SlotB["Slot B Application (0x10111000, 956 KB)"]
+    SlotA -->|lwIP HTTP Chunked Download| SlotB
+    SlotB -->|Self-test passes -> confirm; fails -> watchdog rollback| SSBL
 ```
 
-## Hardware And Software Needed
+---
 
-- Raspberry Pi Pico W
-- USB cable
-- Wi-Fi network on 2.4 GHz
-- Serial terminal, for example PuTTY, minicom, or `screen`
-- Raspberry Pi Pico C/C++ SDK
-- CMake and ARM GCC toolchain
-- Python 3 for the local OTA release server
-- Optional: LaTeX distribution with Beamer to build the slides
+## Modules Overview
 
-## First Installation
+| Directory | Focus Area | Key Technologies & Files |
+| :--- | :--- | :--- |
+| `ota-ab-bootloader/` | Dual-slot Wi-Fi A/B OTA bootloader & self-test rollback | `bootloader/ssbl.c`, `bootloader/boot_metadata.c`, `ota/ota_manager.c`, `ota/ota_network.c`, `ota/ota_flash.c`, custom linker overrides (`linker/slot_a/`, `linker/slot_b/`), Flask release server (`server/server.py`) |
+| `rp2040-power-and-sleep-modes/` | Low-power profiling & telemetry bridge | `PowerAndSleepMode.cpp`, `blink.pio`, I2C drivers for **INA238** power monitor (`ina238.cpp/.hpp`) and **MAX17048** battery fuel gauge (`max17048.cpp/.hpp`), dual-Pico UART logger (`PicoUart1Bridge.cpp`, `sender_main.c`) |
+| `rp2040-dmx512-pio/` | Deterministic DMX512 lighting protocol via PIO | Custom PIO assembly (`dmx.pio`), `main.c`, CMake PIO header generation |
+| `rp2040-dma/` | Direct Memory Access controller transfers | `src/main.cpp`, memory-to-memory & peripheral DMA pipeline (`README.md`) |
+| `rp2040-multicore/` | Dual-core Cortex-M0+ execution & FIFO synchronization | `main.c`, multicore design notes (`Answer.md`) |
+| `rp2040-pio-basics/` | Programmable I/O (PIO) state-machine fundamentals | `PIO_Implementation.c`, `shift_out.pio`, `hellp.pio` |
+| `rp2040-usb-hid/` | Custom USB HID peripheral firmware | TinyUSB descriptors (`usb_descriptors.c`, `tusb_config.h`), `main.c`, logbook notes |
+| `security-and-otp/` | Embedded OTA security & OTP architecture notes | `security_otp_answers.md`, ESP32 OTA security design & threat model notes |
 
-The first installation is done once over USB:
+---
 
-1. Build the bootloader and initial firmware.
-2. Hold `BOOTSEL` while plugging in the Pico W.
-3. Copy the generated `.uf2` file to the `RPI-RP2` drive.
-4. Open serial at `115200` baud.
-5. Confirm the initial firmware prints:
+## Building the A/B OTA Firmware (`ota-ab-bootloader/`)
 
-```text
-[SSBL] Starting
-[SSBL] Active slot: A
-[APP] Firmware 1.0.0
-[APP] Slot A
-[WIFI] Connected
-```
-
-After this, future firmware changes should use OTA instead of USB flashing.
-
-## Build Guide
-
-Typical Pico SDK build shape:
-
-```powershell
-cmake -S . -B build -DPICO_BOARD=pico_w -DWIFI_SSID="YourWifi" -DWIFI_PASSWORD="YourPassword"
-cmake --build build
-```
-
-Expected release outputs:
-
-```text
-server/releases/firmware-1.0.0.bin
-server/releases/firmware-2.0.0.bin
-server/releases/firmware-3.0.0.bin
-server/releases/firmware-4.0.0-bad.bin
-```
-
-## Run The Local OTA Server
-
-From the project root:
-
-```powershell
-cd server
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install flask
-python server.py
-```
-
-Open the dashboard:
-
-```text
-http://localhost:5000
-```
-
-Expected server endpoints:
-
-```text
-GET  /api/releases
-GET  /api/device
-GET  /api/status
-GET  /api/ota
-GET  /firmware/<version>
-POST /api/deploy
-```
-
-## Demo Test Sequence
-
-### Test A: Successful OTA
-
-1. Start with firmware `1.0.0` in Slot A.
-2. In the dashboard, deploy `2.0.0`.
-3. Watch serial logs reach 100 percent.
-4. Device reboots.
-5. Confirm:
-
-```text
-[APP] Firmware 2.0.0
-[APP] Slot B
-[BOOT] Firmware confirmed
-```
-
-Pass condition: active slot changes from A to B.
-
-### Test B: Interrupted OTA
-
-1. Enable the deterministic interruption mode:
-
-```text
-OTA_TEST_INTERRUPT_PERCENT=50
-```
-
-2. Deploy `3.0.0`.
-3. Confirm the download stops at 50 percent.
-4. Confirm the active firmware remains `2.0.0` in Slot B.
-
-Pass condition: incomplete Slot A image is not booted.
-
-### Test C: Retry OTA
-
-1. Disable interruption mode.
-2. Deploy `3.0.0` again.
-3. Confirm download and write reach 100 percent.
-4. Device reboots.
-5. Confirm:
-
-```text
-[APP] Firmware 3.0.0
-[APP] Slot A
-```
-
-Pass condition: retry succeeds and slot switches B -> A.
-
-### Test D: Bad Firmware Recovery
-
-1. Deploy intentional failing release `4.0.0-bad`.
-2. Firmware boots but self-test fails.
-3. Device marks the pending slot invalid and reboots.
-4. SSBL selects previous working firmware.
-
-Pass condition:
-
-```text
-[SELFTEST] FAIL
-[RECOVERY] Returning to previous firmware
-[APP] Firmware 3.0.0
-[APP] Slot A
-```
-
-## Presentation Files
-
-- Main slides: `presentation/ota_demo.tex`
-- Reference/provenance notes: `docs/REFERENCES.md`
-- Code explanation notes: `docs/SOURCE_CODE_EXPLANATION.md`
-- Live demo script: `docs/DEMO_SCRIPT.md`
-- Detailed implementation tutorial: `docs/IMPLEMENTATION_TUTORIAL.md`
-
-Build the slides:
-
-```powershell
-cd presentation
-pdflatex ota_demo.tex
-pdflatex ota_demo.tex
-```
-
-## Troubleshooting
-
-- Pico does not connect to Wi-Fi: check SSID/password, use 2.4 GHz, and verify the build defines.
-- Server unreachable: confirm laptop and Pico W are on the same network and use the laptop IP address, not `localhost`, inside device firmware.
-- OTA stops early: verify simulated interruption is disabled unless testing failure.
-- New firmware does not boot: check image size, slot boundary, metadata state, and vector/header validation.
-- Device keeps rolling back: inspect self-test result and pending boot attempt counter.
-- Flash write crashes: ensure flash erase/program code follows Pico SDK flash safety rules.
-
-## Known Limitations
-
-- This demo intentionally excludes cryptographic signatures, secure boot, authentication, authorization, flash encryption, and anti-rollback security.
-- The rollback mechanism is reliability-oriented only.
-- The local Flask server is for demonstration, not production deployment.
+1. Copy `ota-ab-bootloader/include/wifi_config.example.h` to `ota-ab-bootloader/include/wifi_config.h` and configure your Wi-Fi credentials (git-ignored).
+2. Set `OTA_SERVER_HOST` in `ota-ab-bootloader/include/ota_config.h` to your local Flask server IP.
+3. Build with Raspberry Pi Pico SDK 2.3.0 (`app_slot_a`, `app_slot_b`, and `ssbl` targets):
+   ```bash
+   cmake -S ota-ab-bootloader -B build -DPICO_BOARD=pico_w
+   cmake --build build
+   ```
+4. Run the release server:
+   ```bash
+   python ota-ab-bootloader/server/server.py
+   ```

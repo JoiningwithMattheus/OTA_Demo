@@ -1,0 +1,92 @@
+.pio_version 0
+
+.program dmx
+.wrap_target
+
+; DMX512 transmitter.
+; CPU protocol:
+;   1. Push the number of bytes in the frame, including the DMX start code.
+;   2. Push each byte as one 32-bit FIFO word. Only the lower 8 bits are used.
+
+; --- BREAK ---
+; DMX BREAK must be low for at least 88 us.
+; This produces about 126 us including the set instructions, which is safe.
+    set pins, 0
+    set x, 30
+
+break_loop:
+    nop [2]
+    jmp x-- break_loop
+
+; --- MAB: Mark After Break ---
+; DMX MAB must be high for at least 8 us.
+    set pins, 1 [7]
+
+; --- DATA ---
+; First word from the TX FIFO is the number of bytes to send.
+    pull block
+    mov y, osr
+
+pull_next_byte:
+    jmp !y end_frame
+    pull block
+
+    ; Prepare the 8-bit loop while the line is still high.
+    ; This cycle is counted as part of the previous stop/mark time.
+    set x, 7
+
+    ; Start bit: 4 us low.
+    set pins, 0 [3]
+
+bit_loop:
+    out pins, 1 [2]
+    jmp x-- bit_loop
+
+    ; Stop/mark time:
+    ; Non-final byte: set(4) + jmp(1) + jmp !y(1) + pull(1) + set x(1) = 8 us.
+    ; Final byte:     set(4) + jmp(1) + jmp !y(1) + end_frame set(2) = 8 us.
+    set pins, 1 [3]
+    jmp y-- pull_next_byte
+
+end_frame:
+    set pins, 1 [1]
+.wrap
+
+
+% c-sdk {
+#include <stdint.h>
+
+static inline void dmx_program_init(PIO pio, uint sm, uint offset, uint pin) {
+    pio_sm_config c = dmx_program_get_default_config(offset);
+
+    // 125 MHz system clock / 125 = 1 MHz PIO clock.
+    // One PIO instruction cycle is therefore 1 us.
+    sm_config_set_clkdiv(&c, 125.0f);
+
+    // Shift right means OUT sends bit 0 first, then bit 1, etc.
+    // DMX512 data bytes are transmitted LSB first.
+    sm_config_set_out_shift(&c, true, false, 8);
+    sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_TX);
+
+    sm_config_set_set_pins(&c, pin, 1);
+    sm_config_set_out_pins(&c, pin, 1);
+
+    pio_gpio_init(pio, pin);
+    pio_sm_set_consecutive_pindirs(pio, sm, pin, 1, true);
+
+    pio_sm_init(pio, sm, offset, &c);
+    pio_sm_set_enabled(pio, sm, true);
+}
+
+static inline void dmx_send_frame(PIO pio, uint sm, const uint8_t *data, uint length) {
+    if (length == 0) {
+        return;
+    }
+
+    pio_sm_put_blocking(pio, sm, length);
+
+    for (uint i = 0; i < length; ++i) {
+        pio_sm_put_blocking(pio, sm, data[i]);
+    }
+}
+%}
